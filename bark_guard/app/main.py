@@ -12,7 +12,7 @@ import numpy as np
 
 from classifier import HOP, RATE, WINDOW, Classifier, level_db
 from features import FeatureLog
-from logic import BarkClock, may_talk
+from logic import BarkClock, SessionTimer, may_talk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -140,6 +140,7 @@ class Guard:
     def __init__(self, opt, ha, speaker, classifier):
         self.opt, self.ha, self.speaker, self.model = opt, ha, speaker, classifier
         self.clock = BarkClock(opt["merge_gap_seconds"])
+        self.session = SessionTimer(opt.get("pause_seconds", 60), opt.get("clear_seconds", 300))
         self.features = FeatureLog(os.path.join(DATA, "barks"))
         self.level, self.sent, self.sent_at, self.windows = None, None, 0.0, 0
 
@@ -153,24 +154,25 @@ class Guard:
                 if level >= self.opt["min_level_db"]:
                     self.level = round(level, 1)
                     self.clock.add(t - WINDOW / RATE, t)
+                    self.session.add(t - WINDOW / RATE, t)
         self.report(t, "on")
 
     def label(self, who):
-        """Say whose barking the last half hour was. Joined later with barks/ by time."""
-        now = time.time()
-        spans = [(max(s, now - 1800), e) for s, e in list(self.clock.spans) if e > now - 1800]
-        if not spans:
+        """Say whose barking the latest spell was. Joined later with barks/ by time."""
+        now, spell = time.time(), self.session
+        if spell.last is None or now - spell.last > 1800:
             return "nothing_recent"
         with open(os.path.join(DATA, "labels.csv"), "a") as f:
-            f.write(f"{now:.0f},{who},{spans[0][0]:.1f},{spans[-1][1]:.1f}\n")
+            f.write(f"{now:.0f},{who},{spell.begin:.1f},{spell.last:.1f}\n")
         return who
 
     def report(self, now, listening):
         barking = "on" if self.clock.active(now) else "off"
         hour = round(self.clock.total(now, 3600) / 60, 1)
         half = round(self.clock.total(now, 1800) / 60, 1)
+        spell = round(self.session.value(now) / 60, 1)
         # The timed resend brings the entities back after HA restarts.
-        state = (listening, barking, hour, half)
+        state = (listening, barking, hour, half, spell)
         changed = self.sent is None or state[:2] != self.sent[:2]
         if not changed and now - self.sent_at < (15 if state != self.sent else 300):
             return
@@ -179,8 +181,9 @@ class Guard:
                      device_class="connectivity")
         self.ha.post("binary_sensor.back_yard_barking", barking, friendly_name="后院狗叫",
                      device_class="sound", level_db=self.level)
-        for name, value, label in (("60min", hour, "一小时"), ("30min", half, "30 分钟")):
-            self.ha.post(f"sensor.back_yard_bark_{name}", value, friendly_name=f"后院狗叫 {label}累计",
+        for name, value, label in (("session", spell, "本次计时"), ("60min", hour, "一小时累计"),
+                                   ("30min", half, "30 分钟累计")):
+            self.ha.post(f"sensor.back_yard_bark_{name}", value, friendly_name=f"后院狗叫 {label}",
                          unit_of_measurement="min", state_class="measurement", icon="mdi:dog")
 
 

@@ -24,6 +24,27 @@ class BarkClock:
         return bool(self.spans) and now - self.spans[-1][1] <= self.gap
 
 
+class SessionTimer:
+    """One spell of barking. Runs across gaps of up to `pause` seconds, holds in
+    longer ones, and starts again after `clear` seconds of quiet."""
+
+    def __init__(self, pause=60.0, clear=300.0):
+        self.pause, self.clear = pause, clear
+        self.seconds, self.begin, self.last = 0.0, None, None
+
+    def add(self, start, end):
+        if self.last is None or start - self.last > self.clear:
+            self.seconds, self.begin = end - start, start
+        elif start - self.last <= self.pause:
+            self.seconds += max(0.0, end - self.last)
+        else:
+            self.seconds += end - start
+        self.last = end if self.last is None else max(self.last, end)
+
+    def value(self, now):
+        return 0.0 if self.last is None or now - self.last > self.clear else self.seconds
+
+
 def may_talk(now, hour, last, min_gap):
     """None when allowed, otherwise the reason."""
     if not 7 <= hour < 22:
