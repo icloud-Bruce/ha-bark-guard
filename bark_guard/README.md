@@ -1,0 +1,10 @@
+# Bark Guard 狗叫检测
+
+从 go2rtc 取后院摄像头的声音，用 YAMNet 识别狗叫，把累计时长报给 Home Assistant。
+
+- **不保存录音。** 每声狗叫只存时间、分数、响度和 1024 个特征数值（每天最多 2000 条，保留 30 天），用来以后分辨是哪只狗。
+- 命令（`hassio.addon_stdin` 的 `input`）：`{"command":"test"}` 放提示音；`{"command":"say"}` 放录音（间隔 ≥10 分钟，22:00–07:00 不放）；`{"command":"label","who":"mine|neighbour|not_dog"}` 标记最近半小时是谁在叫。
+- 放音要在设置里填摄像头地址和验证码；留空就不会放音。
+- 需要支持 AVX 的 CPU。
+
+构建时按固定版本下载并校验：Google YAMNet 模型（经 Bugarrun/rtsp-bark-detector-addon）、[Poliuk/ezviz-local](https://github.com/Poliuk/ezviz-local) 的本地对讲代码（Apache-2.0，移植自 pyEzvizApi）。
