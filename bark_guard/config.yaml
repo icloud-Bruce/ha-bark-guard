@@ -1,5 +1,5 @@
 name: Bark Guard 狗叫检测
-version: "0.2.0"
+version: "0.3.0"
 slug: bark_guard
 description: 听前后院摄像头的声音，累计狗叫时长并报给 Home Assistant。不保存录音。
 arch: [amd64]
@@ -19,7 +19,7 @@ options:
   merge_gap_seconds: 3
   pause_seconds: 60
   clear_seconds: 300
-  min_level_db: -100
+  loud_db: -35
   camera_host: ""
   camera_code: ""
   recording: "/media/dog/quiet.wav"
@@ -31,7 +31,7 @@ schema:
   merge_gap_seconds: float(0,10)
   pause_seconds: float(5,300)
   clear_seconds: float(30,1800)
-  min_level_db: float(-100,0)
+  loud_db: float(-100,0)
   camera_host: str
   camera_code: password?
   recording: str

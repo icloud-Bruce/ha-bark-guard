@@ -5,7 +5,7 @@
 - **不保存录音。** 每声狗叫只存时间、分数、响度和 1024 个特征数值（每天最多 2000 条，保留 30 天），用来以后分辨是哪只狗。
 - 命令（`hassio.addon_stdin` 的 `input`）：`{"command":"test"}` 放提示音；`{"command":"say"}` 放录音（间隔 ≥10 分钟，22:00–07:00 不放）；`{"command":"label","who":"mine|neighbour|not_dog"}` 标记最近一次（半小时内）是谁在叫。
 - 本次计时 `sensor.back_yard_bark_session`（分钟）：安静不超过 `pause_seconds` 就继续计，更久就暂停，满 `clear_seconds` 清零。
-- 两个摄像头共用一个计时，同一声只算一次。`front_url` 留空就只听后院。`sensor.back_yard_bark_place` 是按两边响度估的位置：right / back / left_or_far / unknown。
+- 两个摄像头共用一个计时，同一声只算一次。`front_url` 留空就只听后院。每声取两边较响的峰值，低于 `loud_db` 的当作远处的狗，不计时、只存特征。
 - 放音要在设置里填摄像头地址和验证码；留空就不会放音。
 - 需要支持 AVX 的 CPU。
 

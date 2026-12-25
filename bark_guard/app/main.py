@@ -12,7 +12,7 @@ import numpy as np
 
 from classifier import HOP, RATE, WINDOW, Classifier, level_db
 from features import FeatureLog
-from logic import BarkClock, Locator, SessionTimer, may_talk
+from logic import BarkClock, Loudness, SessionTimer, may_talk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -140,7 +140,7 @@ class Camera:
     def __init__(self, name, url, threshold, folder):
         self.name, self.url, self.threshold = name, url, threshold
         self.features = FeatureLog(os.path.join(DATA, folder))
-        self.up, self.windows, self.level, self.barks = None, 0, None, 0
+        self.up, self.windows = None, 0
 
 
 class Guard:
@@ -148,7 +148,7 @@ class Guard:
         self.opt, self.ha, self.speaker, self.model, self.cameras = opt, ha, speaker, classifier, cameras
         self.clock = BarkClock(opt["merge_gap_seconds"])
         self.session = SessionTimer(opt.get("pause_seconds", 60), opt.get("clear_seconds", 300))
-        self.places = Locator()
+        self.loudness, self.last_db, self.counted, self.faint = Loudness(), {}, 0, 0
         self.sent, self.sent_at = None, 0.0
         self.lock = threading.Lock()
 
@@ -174,19 +174,24 @@ class Guard:
         level = level_db(wave)
         with self.lock:
             camera.windows += 1
-            self.places.level(camera.name, t, level)
+            self.loudness.level(camera.name, t, level)
             if t >= self.speaker.muted_until:
                 score = self.model.score(wave)
                 if score >= camera.threshold:
                     camera.features.add(t, score, level, self.model.embedding())
-                    if level >= self.opt["min_level_db"]:
-                        camera.level, camera.barks = round(level, 1), camera.barks + 1
-                        # Both cameras feed one clock and one timer: overlaps count once.
-                        self.clock.add(t - WINDOW / RATE, t)
-                        if self.session.add(t - WINDOW / RATE, t):
-                            self.places.new_spell()
-                        self.places.bark(t)
+                    self.loudness.bark(t - WINDOW / RATE, t)
             self.report(time.time())
+
+    def count(self, now):
+        """Both cameras feed one clock and one timer, so overlaps count once."""
+        for start, end, peaks in self.loudness.settled(now):
+            self.last_db = {f"{camera}_db": round(db, 1) for camera, db in peaks.items()}
+            if max(peaks.values(), default=0) < self.opt.get("loud_db", -35):
+                self.faint += 1
+                continue
+            self.counted += 1
+            self.clock.add(start, end)
+            self.session.add(start, end)
 
     def label(self, who):
         """Say whose barking the latest spell was. Joined later with barks*/ by time."""
@@ -195,18 +200,18 @@ class Guard:
             if spell.last is None or now - spell.last > 1800:
                 return "nothing_recent"
             with open(os.path.join(DATA, "labels.csv"), "a") as f:
-                f.write(f"{now:.0f},{who},{spell.begin:.1f},{spell.last:.1f},{self.places.guess(now)}\n")
+                f.write(f"{now:.0f},{who},{spell.begin:.1f},{spell.last:.1f}\n")
             return who
 
     def report(self, now):
+        self.count(now)
         listening = "on" if all(c.up for c in self.cameras) else "off"
-        barking = "on" if self.clock.active(now) else "off"
+        barking = "on" if self.clock.active(now - Loudness.WAIT) else "off"
         hour = round(self.clock.total(now, 3600) / 60, 1)
         half = round(self.clock.total(now, 1800) / 60, 1)
         spell = round(self.session.value(now) / 60, 1)
-        place = self.places.guess(now) if spell or barking == "on" else "none"
         # The timed resend brings the entities back after HA restarts.
-        state = (listening, barking, hour, half, spell, place)
+        state = (listening, barking, hour, half, spell, self.counted, self.faint)
         changed = self.sent is None or state[:2] != self.sent[:2]
         if not changed and now - self.sent_at < (15 if state != self.sent else 300):
             return
@@ -214,10 +219,7 @@ class Guard:
         self.ha.post("binary_sensor.bark_guard_listening", listening, friendly_name="狗叫检测在听",
                      device_class="connectivity", **{c.name: bool(c.up) for c in self.cameras})
         self.ha.post("binary_sensor.back_yard_barking", barking, friendly_name="狗叫", device_class="sound",
-                     **{f"{c.name}_level_db": c.level for c in self.cameras},
-                     **{f"{c.name}_heard": c.barks for c in self.cameras})
-        self.ha.post("sensor.back_yard_bark_place", place, friendly_name="狗叫大概位置", icon="mdi:map-marker",
-                     **self.places.levels(now))
+                     counted=self.counted, faint=self.faint, **self.last_db)
         for name, value, label in (("session", spell, "本次计时"), ("60min", hour, "一小时累计"),
                                    ("30min", half, "30 分钟累计")):
             self.ha.post(f"sensor.back_yard_bark_{name}", value, friendly_name=f"狗叫 {label}",
