@@ -12,7 +12,7 @@ import numpy as np
 
 from classifier import HOP, RATE, WINDOW, Classifier, level_db
 from features import FeatureLog
-from logic import BarkClock, SessionTimer, may_talk
+from logic import BarkClock, Locator, SessionTimer, may_talk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -136,54 +136,91 @@ def pcm_windows(url):
         proc.wait()
 
 
+class Camera:
+    def __init__(self, name, url, threshold, folder):
+        self.name, self.url, self.threshold = name, url, threshold
+        self.features = FeatureLog(os.path.join(DATA, folder))
+        self.up, self.windows, self.level, self.barks = None, 0, None, 0
+
+
 class Guard:
-    def __init__(self, opt, ha, speaker, classifier):
-        self.opt, self.ha, self.speaker, self.model = opt, ha, speaker, classifier
+    def __init__(self, opt, ha, speaker, classifier, cameras):
+        self.opt, self.ha, self.speaker, self.model, self.cameras = opt, ha, speaker, classifier, cameras
         self.clock = BarkClock(opt["merge_gap_seconds"])
         self.session = SessionTimer(opt.get("pause_seconds", 60), opt.get("clear_seconds", 300))
-        self.features = FeatureLog(os.path.join(DATA, "barks"))
-        self.level, self.sent, self.sent_at, self.windows = None, None, 0.0, 0
+        self.places = Locator()
+        self.sent, self.sent_at = None, 0.0
+        self.lock = threading.Lock()
 
-    def hear(self, t, wave):
-        self.windows += 1
-        if t >= self.speaker.muted_until:
-            score = self.model.score(wave)
-            if score >= self.opt["bark_threshold"]:
-                level = level_db(wave)
-                self.features.add(t, score, level, self.model.embedding())
-                if level >= self.opt["min_level_db"]:
-                    self.level = round(level, 1)
-                    self.clock.add(t - WINDOW / RATE, t)
-                    self.session.add(t - WINDOW / RATE, t)
-        self.report(t, "on")
+    def listen(self, camera):
+        """Runs for ever in the camera's own thread."""
+        wait = 5
+        while True:
+            started = camera.windows
+            for t, wave in pcm_windows(camera.url):
+                if camera.up is not True:
+                    log(camera.name, "listening")
+                    camera.up = True
+                self.hear(camera, t, wave)
+            if camera.up is not False:
+                log(camera.name, "no audio, retrying")
+                camera.up = False
+            with self.lock:
+                self.report(time.time())
+            wait = 5 if camera.windows - started > 60 else min(wait * 2, 60)
+            time.sleep(wait)
+
+    def hear(self, camera, t, wave):
+        level = level_db(wave)
+        with self.lock:
+            camera.windows += 1
+            self.places.level(camera.name, t, level)
+            if t >= self.speaker.muted_until:
+                score = self.model.score(wave)
+                if score >= camera.threshold:
+                    camera.features.add(t, score, level, self.model.embedding())
+                    if level >= self.opt["min_level_db"]:
+                        camera.level, camera.barks = round(level, 1), camera.barks + 1
+                        # Both cameras feed one clock and one timer: overlaps count once.
+                        self.clock.add(t - WINDOW / RATE, t)
+                        if self.session.add(t - WINDOW / RATE, t):
+                            self.places.new_spell()
+                        self.places.bark(t)
+            self.report(time.time())
 
     def label(self, who):
-        """Say whose barking the latest spell was. Joined later with barks/ by time."""
-        now, spell = time.time(), self.session
-        if spell.last is None or now - spell.last > 1800:
-            return "nothing_recent"
-        with open(os.path.join(DATA, "labels.csv"), "a") as f:
-            f.write(f"{now:.0f},{who},{spell.begin:.1f},{spell.last:.1f}\n")
-        return who
+        """Say whose barking the latest spell was. Joined later with barks*/ by time."""
+        with self.lock:
+            now, spell = time.time(), self.session
+            if spell.last is None or now - spell.last > 1800:
+                return "nothing_recent"
+            with open(os.path.join(DATA, "labels.csv"), "a") as f:
+                f.write(f"{now:.0f},{who},{spell.begin:.1f},{spell.last:.1f},{self.places.guess(now)}\n")
+            return who
 
-    def report(self, now, listening):
+    def report(self, now):
+        listening = "on" if all(c.up for c in self.cameras) else "off"
         barking = "on" if self.clock.active(now) else "off"
         hour = round(self.clock.total(now, 3600) / 60, 1)
         half = round(self.clock.total(now, 1800) / 60, 1)
         spell = round(self.session.value(now) / 60, 1)
+        place = self.places.guess(now) if spell or barking == "on" else "none"
         # The timed resend brings the entities back after HA restarts.
-        state = (listening, barking, hour, half, spell)
+        state = (listening, barking, hour, half, spell, place)
         changed = self.sent is None or state[:2] != self.sent[:2]
         if not changed and now - self.sent_at < (15 if state != self.sent else 300):
             return
         self.sent, self.sent_at = state, now
         self.ha.post("binary_sensor.bark_guard_listening", listening, friendly_name="狗叫检测在听",
-                     device_class="connectivity")
-        self.ha.post("binary_sensor.back_yard_barking", barking, friendly_name="后院狗叫",
-                     device_class="sound", level_db=self.level)
+                     device_class="connectivity", **{c.name: bool(c.up) for c in self.cameras})
+        self.ha.post("binary_sensor.back_yard_barking", barking, friendly_name="狗叫", device_class="sound",
+                     **{f"{c.name}_level_db": c.level for c in self.cameras},
+                     **{f"{c.name}_heard": c.barks for c in self.cameras})
+        self.ha.post("sensor.back_yard_bark_place", place, friendly_name="狗叫大概位置", icon="mdi:map-marker",
+                     **self.places.levels(now))
         for name, value, label in (("session", spell, "本次计时"), ("60min", hour, "一小时累计"),
                                    ("30min", half, "30 分钟累计")):
-            self.ha.post(f"sensor.back_yard_bark_{name}", value, friendly_name=f"后院狗叫 {label}",
+            self.ha.post(f"sensor.back_yard_bark_{name}", value, friendly_name=f"狗叫 {label}",
                          unit_of_measurement="min", state_class="measurement", icon="mdi:dog")
 
 
@@ -197,22 +234,14 @@ def main():
     for _ in range(20):
         classifier.score(np.zeros(WINDOW, np.float32))
     log(f"model ready, {(time.time() - began) * 50:.0f} ms per window")
-    guard = Guard(opt, ha, speaker, classifier)
+    cameras = [Camera("back", opt["stream_url"], opt["bark_threshold"], "barks")]
+    if opt.get("front_url"):
+        cameras.append(Camera("front", opt["front_url"], opt.get("front_threshold", 0.4), "barks_front"))
+    guard = Guard(opt, ha, speaker, classifier, cameras)
     threading.Thread(target=commands, args=(speaker, opt, guard), daemon=True).start()
-    wait, up = 5, None
-    while True:
-        started = guard.windows
-        for t, wave in pcm_windows(opt["stream_url"]):
-            if up is not True:
-                log("listening")
-                up = True
-            guard.hear(t, wave)
-        if up is not False:
-            log("no audio, retrying")
-            up = False
-        guard.report(time.time(), "off")
-        wait = 5 if guard.windows - started > 60 else min(wait * 2, 60)
-        time.sleep(wait)
+    for camera in cameras[1:]:
+        threading.Thread(target=guard.listen, args=(camera,), daemon=True).start()
+    guard.listen(cameras[0])
 
 
 if __name__ == "__main__":
