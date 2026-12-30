@@ -23,6 +23,15 @@ class FeatureLog:
         with open(path, "ab") as f:
             f.write(row.tobytes())
 
+    def between(self, begin, end):
+        found = [np.zeros(0, RECORD)]
+        for day in sorted({time.strftime("%Y-%m-%d.bin", time.localtime(t)) for t in (begin, end)}):
+            path = os.path.join(self.folder, day)
+            if os.path.exists(path):
+                rows = np.fromfile(path, RECORD)
+                found.append(rows[(rows["t"] >= begin) & (rows["t"] <= end)])
+        return np.concatenate(found)
+
     def prune(self, now):
         oldest = time.strftime("%Y-%m-%d.bin", time.localtime(now - self.days * 86400))
         for name in os.listdir(self.folder):

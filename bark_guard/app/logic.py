@@ -77,3 +77,12 @@ def may_talk(now, hour, last, min_gap):
     if last is not None and now - last < min_gap:
         return "too_soon"
     return None
+
+
+def other_sound(scores, limits):
+    """The kind furthest above its own limit, as (kind, score), or (None, 0)."""
+    over = {k: v / limits[k] for k, v in scores.items() if v >= limits[k]}
+    if not over:
+        return None, 0.0
+    kind = max(over, key=over.get)
+    return kind, scores[kind]

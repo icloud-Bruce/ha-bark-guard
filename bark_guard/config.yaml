@@ -1,5 +1,5 @@
 name: Bark Guard 狗叫检测
-version: "0.3.0"
+version: "0.4.0"
 slug: bark_guard
 description: 听前后院摄像头的声音，累计狗叫时长并报给 Home Assistant。不保存录音。
 arch: [amd64]
@@ -16,6 +16,7 @@ options:
   front_url: "http://172.30.32.1:1984/api/stream.aac?src=front_yard"
   bark_threshold: 0.4
   front_threshold: 0.4
+  whine_threshold: 0.15
   merge_gap_seconds: 3
   pause_seconds: 60
   clear_seconds: 300
@@ -28,6 +29,7 @@ schema:
   front_url: str?
   bark_threshold: float(0.1,0.95)
   front_threshold: float(0.1,0.95)
+  whine_threshold: float(0.05,0.95)?
   merge_gap_seconds: float(0,10)
   pause_seconds: float(5,300)
   clear_seconds: float(30,1800)

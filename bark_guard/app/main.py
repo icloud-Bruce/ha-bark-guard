@@ -10,9 +10,10 @@ import urllib.request
 import imageio_ffmpeg
 import numpy as np
 
-from classifier import HOP, RATE, WINDOW, Classifier, level_db
+from classifier import HOP, OTHERS, RATE, WINDOW, Classifier, level_db
 from features import FeatureLog
-from logic import BarkClock, Loudness, SessionTimer, may_talk
+from logic import BarkClock, Loudness, SessionTimer, may_talk, other_sound
+from spells import MOOD, WHO, Spells
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -21,7 +22,7 @@ DATA = os.environ.get("BARK_DATA", "/data")
 API = os.environ.get("BARK_API", "http://supervisor/core/api")
 SILENCE_TIMEOUT = 20
 TALK_GAP, TEST_GAP, TALK_MAX = 600, 20, 10
-LABELS = ("mine", "neighbour", "not_dog")
+LABELS = (*WHO, *MOOD)
 
 
 def log(*parts):
@@ -111,7 +112,7 @@ def commands(speaker, opt, guard):
         elif command == "test":
             speaker.play(os.path.join(HERE, "talk/chime.wav"), TEST_GAP)
         elif command == "label" and value.get("who") in LABELS:
-            log("label:", guard.label(value["who"]))
+            log("label:", guard.label(value))
 
 
 def pcm_windows(url):
@@ -140,6 +141,7 @@ class Camera:
     def __init__(self, name, url, threshold, folder):
         self.name, self.url, self.threshold = name, url, threshold
         self.features = FeatureLog(os.path.join(DATA, folder))
+        self.others = {k: FeatureLog(os.path.join(DATA, folder.replace("barks", k))) for k in OTHERS}
         self.up, self.windows = None, 0
 
 
@@ -150,6 +152,8 @@ class Guard:
         self.session = SessionTimer(opt.get("pause_seconds", 60), opt.get("clear_seconds", 300))
         self.loudness, self.last_db, self.counted, self.faint = Loudness(), {}, 0, 0
         self.sent, self.sent_at = None, 0.0
+        self.spells = Spells(DATA)
+        self.limits = {"whine": opt.get("whine_threshold", 0.15), "yip": 0.2, "howl": 0.3, "growl": 0.4}
         self.lock = threading.Lock()
 
     def listen(self, camera):
@@ -180,7 +184,17 @@ class Guard:
                 if score >= camera.threshold:
                     camera.features.add(t, score, level, self.model.embedding())
                     self.loudness.bark(t - WINDOW / RATE, t)
+                    self.sound("bark", t, level)
+                else:
+                    kind, score = other_sound(self.model.other_scores(), self.limits)
+                    if kind:
+                        camera.others[kind].add(t, score, level, self.model.embedding())
+                        self.sound(kind, t, level)
             self.report(time.time())
+
+    def sound(self, kind, t, level):
+        self.spells.settle(t)
+        self.spells.add(kind, t - WINDOW / RATE, t, level)
 
     def count(self, now):
         """Both cameras feed one clock and one timer, so overlaps count once."""
@@ -193,26 +207,50 @@ class Guard:
             self.clock.add(start, end)
             self.session.add(start, end)
 
-    def label(self, who):
-        """Say whose barking the latest spell was. Joined later with barks*/ by time."""
+    def label(self, value):
+        """Three ways to say which sounds: a line of the HA list ("spell"), a time span
+        ("begin" and "end"), or neither for the latest spell of barking (notification buttons)."""
         with self.lock:
-            now, spell = time.time(), self.session
-            if spell.last is None or now - spell.last > 1800:
+            now, who, session = time.time(), value["who"], self.session
+            self.spells.settle(now)
+            if value.get("spell"):
+                found = self.spells.find(value["spell"])
+                if found is None:
+                    return "no_such_spell"
+                spans = [(found.begin, found.end)]
+            elif "begin" in value:
+                try:
+                    begin, end = float(value["begin"]), float(value["end"])
+                except (KeyError, TypeError, ValueError):
+                    return "bad_time"
+                if not 0 <= end - begin <= 3600:
+                    return "bad_time"
+                spans = self.spells.inside(begin, end) or [(begin, end)]
+            elif session.last is None or now - session.last > 1800:
                 return "nothing_recent"
-            with open(os.path.join(DATA, "labels.csv"), "a") as f:
-                f.write(f"{now:.0f},{who},{spell.begin:.1f},{spell.last:.1f}\n")
-            return who
+            else:
+                self.spells.close()
+                begin, end = session.begin, session.last
+                spans = self.spells.inside(begin, end) or [(begin, end)]
+            logs = [log for c in self.cameras for log in (c.features, *c.others.values())]
+            kept = sum(self.spells.label(who, begin, end, logs) for begin, end in spans)
+            self.sent = None
+            self.report(now)
+            return f"{who}, {len(spans)} spells, {kept} rows"
 
     def report(self, now):
         self.count(now)
+        self.spells.settle(now)
+        sounds, listing = self.spells.counts(now), self.spells.listing()
         listening = "on" if all(c.up for c in self.cameras) else "off"
         barking = "on" if self.clock.active(now - Loudness.WAIT) else "off"
         hour = round(self.clock.total(now, 3600) / 60, 1)
         half = round(self.clock.total(now, 1800) / 60, 1)
         spell = round(self.session.value(now) / 60, 1)
         # The timed resend brings the entities back after HA restarts.
-        state = (listening, barking, hour, half, spell, self.counted, self.faint)
-        changed = self.sent is None or state[:2] != self.sent[:2]
+        newest = listing[0]["text"] if listing else "none"
+        state = (listening, barking, newest, hour, half, spell, self.counted, self.faint, sounds)
+        changed = self.sent is None or state[:3] != self.sent[:3]
         if not changed and now - self.sent_at < (15 if state != self.sent else 300):
             return
         self.sent, self.sent_at = state, now
@@ -220,6 +258,15 @@ class Guard:
                      device_class="connectivity", **{c.name: bool(c.up) for c in self.cameras})
         self.ha.post("binary_sensor.back_yard_barking", barking, friendly_name="狗叫", device_class="sound",
                      counted=self.counted, faint=self.faint, **self.last_db)
+        samples, days = self.spells.samples()
+        self.ha.post("sensor.bark_guard_last_spell", newest, friendly_name="狗声 最近一阵", icon="mdi:dog",
+                     spells=listing)
+        self.ha.post("sensor.back_yard_whine_today", sounds["whine"], friendly_name="今天哼唧",
+                     unit_of_measurement="次", icon="mdi:dog-side", bark=sounds["bark"], yip=sounds["yip"],
+                     howl=sounds["howl"], growl=sounds["growl"])
+        self.ha.post("sensor.bark_guard_samples", samples["mine"] + samples["neighbour"],
+                     friendly_name="狗声 已标样本", unit_of_measurement="阵", icon="mdi:label-multiple",
+                     **samples, **{f"{who}_days": n for who, n in days.items()})
         for name, value, label in (("session", spell, "本次计时"), ("60min", hour, "一小时累计"),
                                    ("30min", half, "30 分钟累计")):
             self.ha.post(f"sensor.back_yard_bark_{name}", value, friendly_name=f"狗叫 {label}",
