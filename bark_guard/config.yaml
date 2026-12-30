@@ -1,5 +1,5 @@
 name: Bark Guard 狗叫检测
-version: "0.4.0"
+version: "0.4.1"
 slug: bark_guard
 description: 听前后院摄像头的声音，累计狗叫时长并报给 Home Assistant。不保存录音。
 arch: [amd64]

@@ -207,6 +207,9 @@ class Guard:
             self.clock.add(start, end)
             self.session.add(start, end)
 
+    def logs(self):
+        return [log for c in self.cameras for log in (c.features, *c.others.values())]
+
     def label(self, value):
         """Three ways to say which sounds: a line of the HA list ("spell"), a time span
         ("begin" and "end"), or neither for the latest spell of barking (notification buttons)."""
@@ -232,11 +235,10 @@ class Guard:
                 self.spells.close()
                 begin, end = session.begin, session.last
                 spans = self.spells.inside(begin, end) or [(begin, end)]
-            logs = [log for c in self.cameras for log in (c.features, *c.others.values())]
-            kept = sum(self.spells.label(who, begin, end, logs) for begin, end in spans)
+            kept = sum(self.spells.label(who, begin, end, self.logs()) for begin, end in spans)
             self.sent = None
             self.report(now)
-            return f"{who}, {len(spans)} spells, {kept} rows"
+            return f"{who}, {len(spans)} spells, {kept} new rows"
 
     def report(self, now):
         self.count(now)
@@ -287,6 +289,7 @@ def main():
     if opt.get("front_url"):
         cameras.append(Camera("front", opt["front_url"], opt.get("front_threshold", 0.4), "barks_front"))
     guard = Guard(opt, ha, speaker, classifier, cameras)
+    log(f"{len(guard.spells.labels)} labels, {guard.spells.keep_labelled(guard.logs())} new rows kept")
     threading.Thread(target=commands, args=(speaker, opt, guard), daemon=True).start()
     for camera in cameras[1:]:
         threading.Thread(target=guard.listen, args=(camera,), daemon=True).start()

@@ -111,6 +111,10 @@ class Spells:
         self._note(label, begin, end)
         return sum(self._keep(log, begin, end) for log in logs)
 
+    def keep_labelled(self, logs):
+        """Also covers labels made before labelled numbers were kept."""
+        return sum(self._keep(log, *span) for span in self.labels for log in logs)
+
     def _keep(self, log, begin, end):
         # A row's time is the end of its window, up to a second after the sound began.
         rows = log.between(begin - 0.05, end + 0.05)
@@ -118,9 +122,10 @@ class Spells:
             return 0
         os.makedirs(self.kept, exist_ok=True)
         path = os.path.join(self.kept, os.path.basename(log.folder) + ".bin")
-        old = np.fromfile(path, RECORD)["t"] if os.path.exists(path) else []
+        if os.path.exists(path):
+            rows = rows[~np.isin(rows["t"], np.fromfile(path, RECORD)["t"])]
         with open(path, "ab") as f:
-            f.write(rows[~np.isin(rows["t"], old)].tobytes())
+            f.write(rows.tobytes())
         return len(rows)
 
     def samples(self):
