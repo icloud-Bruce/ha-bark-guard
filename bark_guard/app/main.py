@@ -10,7 +10,7 @@ import urllib.request
 import imageio_ffmpeg
 import numpy as np
 
-from classifier import HOP, OTHERS, RATE, WINDOW, Classifier, level_db
+from classifier import EDGES, HOP, OTHERS, RATE, WINDOW, Classifier, band_power, level_db
 from features import FeatureLog
 from logic import BarkClock, Loudness, SessionTimer, may_talk, other_sound
 from spells import MOOD, REASON, WHO, Spells
@@ -185,7 +185,8 @@ class Guard:
             self.loudness.level(camera.name, t, level)
             if t >= self.speaker.muted_until:
                 score = self.model.score(wave)
-                self.ear.add(camera.name, t, self.model.weather_scores(), level)
+                self.ear.add(camera.name, t, self.model.weather_scores(), level,
+                             self.model.everything(), band_power(wave))
                 if score >= camera.threshold:
                     camera.features.add(t, score, level, self.model.embedding())
                     self.loudness.bark(t - WINDOW / RATE, t)
@@ -254,6 +255,9 @@ class Guard:
             self.ha.post(f"sensor.weather_sound_{kind}", max(minute[kind].values()), friendly_name=label,
                          unit_of_measurement="%", state_class="measurement", icon=icon, **minute[kind],
                          **{f"{camera}_db": db for camera, db in minute["db"].items()})
+        self.ha.post("sensor.weather_sound_level", max(minute["db"].values()), friendly_name="室外声音响度",
+                     unit_of_measurement="dB", state_class="measurement", icon="mdi:volume-high",
+                     band_edges_hz=list(EDGES), **minute["db"], **self.ear.heard(self.model.labels))
 
     def report(self, now):
         self.weather(now)

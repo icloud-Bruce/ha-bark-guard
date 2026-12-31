@@ -14,6 +14,7 @@ class Classifier:
     def __init__(self, path):
         with zipfile.ZipFile(path) as z:
             labels = z.read("yamnet_label_list.txt").decode().splitlines()
+        self.labels = labels
         self.bark = labels.index("Bark")
         self.others = {kind: labels.index(name) for kind, name in OTHERS.items()}
         self.weather = {kind: [labels.index(name) for name in names] for kind, names in NAMES.items()}
@@ -38,8 +39,21 @@ class Classifier:
         out = self.it.get_tensor(self.out)[0]
         return {kind: float(max(out[i] for i in ids)) for kind, ids in self.weather.items()}
 
+    def everything(self):
+        return self.it.get_tensor(self.out)[0].astype(np.float64)
+
     def embedding(self):
         return self.it.get_tensor(self.emb).reshape(-1).astype(np.int8)
+
+
+EDGES = (60, 250, 500, 1000, 2000, 4000, 7500)
+
+
+def band_power(wave):
+    """Power in each band, to see what the camera keeps of a sound."""
+    power = np.abs(np.fft.rfft(wave * np.hanning(len(wave)))) ** 2
+    hz = np.fft.rfftfreq(len(wave), 1 / RATE)
+    return np.array([power[(hz >= a) & (hz < b)].sum() for a, b in zip(EDGES, EDGES[1:])]) / len(wave) ** 2
 
 
 def level_db(wave):
