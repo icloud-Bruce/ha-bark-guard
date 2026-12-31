@@ -13,7 +13,7 @@ import numpy as np
 from classifier import HOP, OTHERS, RATE, WINDOW, Classifier, level_db
 from features import FeatureLog
 from logic import BarkClock, Loudness, SessionTimer, may_talk, other_sound
-from spells import MOOD, WHO, Spells
+from spells import MOOD, REASON, WHO, Spells
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -22,7 +22,7 @@ DATA = os.environ.get("BARK_DATA", "/data")
 API = os.environ.get("BARK_API", "http://supervisor/core/api")
 SILENCE_TIMEOUT = 20
 TALK_GAP, TEST_GAP, TALK_MAX = 600, 20, 10
-LABELS = (*WHO, *MOOD)
+LABELS = (*WHO, *MOOD, *REASON)
 
 
 def log(*parts):
@@ -260,7 +260,10 @@ class Guard:
                      device_class="connectivity", **{c.name: bool(c.up) for c in self.cameras})
         self.ha.post("binary_sensor.back_yard_barking", barking, friendly_name="狗叫", device_class="sound",
                      counted=self.counted, faint=self.faint, **self.last_db)
-        samples, days = self.spells.samples()
+        samples, days, reasons = self.spells.samples()
+        week = self.spells.week(now)
+        self.ha.post("sensor.bark_guard_week", week["whine"], friendly_name="近 7 天哼唧", unit_of_measurement="阵",
+                     icon="mdi:calendar-week", **week)
         self.ha.post("sensor.bark_guard_last_spell", newest, friendly_name="狗声 最近一阵", icon="mdi:dog",
                      spells=listing)
         self.ha.post("sensor.back_yard_whine_today", sounds["whine"], friendly_name="今天哼唧",
@@ -268,7 +271,7 @@ class Guard:
                      howl=sounds["howl"], growl=sounds["growl"])
         self.ha.post("sensor.bark_guard_samples", samples["mine"] + samples["neighbour"],
                      friendly_name="狗声 已标样本", unit_of_measurement="阵", icon="mdi:label-multiple",
-                     **samples, **{f"{who}_days": n for who, n in days.items()})
+                     **samples, **reasons, **{f"{who}_days": n for who, n in days.items()})
         for name, value, label in (("session", spell, "本次计时"), ("60min", hour, "一小时累计"),
                                    ("30min", half, "30 分钟累计")):
             self.ha.post(f"sensor.back_yard_bark_{name}", value, friendly_name=f"狗叫 {label}",

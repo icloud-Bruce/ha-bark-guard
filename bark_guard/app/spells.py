@@ -11,7 +11,9 @@ NAMES = {"bark": "吠叫", "whine": "哼唧", "yip": "尖叫", "howl": "嚎叫",
 WHO = {"mine": "Viya", "neighbour": "邻居的", "not_dog": "不是狗"}
 MOOD = {"affection": "撒娇", "want_out": "想出门", "want_food_play": "想吃想玩", "alone": "独自在家",
         "discomfort": "不舒服", "unsure": "不知道"}
-ALL = {**WHO, **MOOD}
+REASON = {"stranger": "对陌生人", "passing_dog": "对路过的狗", "commanded": "指挥叫", "other_reason": "其他原因"}
+ALL = {**WHO, **MOOD, **REASON}
+DAY = 86400
 
 
 def key_of(begin):
@@ -29,12 +31,13 @@ class Spell:
 
 
 class Spells:
-    GAP, RECENT = 20.0, 10
+    GAP, RECENT, KEEP = 20.0, 10, 36 * DAY
 
     def __init__(self, folder):
         self.path, self.labels_path = os.path.join(folder, "spells.csv"), os.path.join(folder, "labels.csv")
         self.kept = os.path.join(folder, "kept")
-        self.open, self.recent, self.today = None, deque(maxlen=self.RECENT), deque()
+        self.open, self.recent, self.month = None, deque(maxlen=self.RECENT), deque()
+        self.since = None
         for row in self._rows(self.path):
             self._remember(Spell(float(row[0]), float(row[1]), float(row[2]), set(row[3].split("+"))))
         self.labels = {}
@@ -59,9 +62,10 @@ class Spells:
 
     def _remember(self, spell):
         self.recent.append(spell)
-        self.today.append(spell)
-        while self.today[0].begin < spell.end - 90000:
-            self.today.popleft()
+        self.month.append(spell)
+        self.since = spell.begin if self.since is None else self.since
+        while self.month[0].begin < spell.end - self.KEEP:
+            self.month.popleft()
 
     def add(self, kind, begin, end, db):
         """Call settle() first. Two cameras may report slightly out of order."""
@@ -91,18 +95,46 @@ class Spells:
     def counts(self, now):
         """Spells with each sound since midnight."""
         day = time.strftime("%Y-%m-%d", time.localtime(now))
-        mine = [s for s in self.today if time.strftime("%Y-%m-%d", time.localtime(s.begin)) == day]
+        mine = [s for s in self.month if s.begin > now - 2 * DAY and time.strftime("%Y-%m-%d", time.localtime(s.begin)) == day]
         return {k: sum(k in s.kinds for s in mine) for k in NAMES}
 
     def inside(self, begin, end):
-        return [(s.begin, s.end) for s in self.recent if begin - 1 <= s.begin and s.end <= end + 1]
+        spans = {(s.begin, s.end) for s in self.recent} | set(self.labels)
+        return sorted(span for span in spans if begin - 1 <= span[0] and span[1] <= end + 1)
+
+    def _said(self, spell):
+        return self.labels.get((round(spell.begin, 1), round(spell.end, 1)), (None, None, None))
+
+    def week(self, now):
+        """The last 7 days against the average of up to 4 weeks before. Sounds known to be
+        another dog, no dog, or made on command are left out."""
+        def tally(begin, end):
+            out, hours = {k: 0 for k in NAMES}, {k: [0] * 24 for k in NAMES}
+            for s in self.month:
+                who, _, reason = self._said(s)
+                if begin < s.begin <= end and who not in ("neighbour", "not_dog") and reason != "commanded":
+                    for k in s.kinds:
+                        out[k] += 1
+                        hours[k][time.localtime(s.begin).tm_hour] += 1
+            return out, hours
+
+        this, hours = tally(now - 7 * DAY, now)
+        days = 0.0 if self.since is None else (now - self.since) / DAY
+        weeks = max(0, min(4, int(days // 7) - 1))
+        usual = tally(now - (weeks + 1) * 7 * DAY, now - 7 * DAY)[0] if weeks else {}
+        out = {"days": round(min(days, 7), 1), "weeks_before": weeks}
+        for k in NAMES:
+            out[k] = this[k]
+            out[f"{k}_usual"] = round(usual[k] / weeks, 1) if weeks else None
+            out[f"{k}_hour"] = hours[k].index(max(hours[k])) if this[k] else None
+        return out
 
     def find(self, text):
         return next((s for s in self.recent if s.text() == text), None)
 
     def _note(self, label, begin, end):
-        group = 0 if label in WHO else 1
-        self.labels.setdefault((round(begin, 1), round(end, 1)), [None, None])[group] = label
+        group = 0 if label in WHO else 1 if label in MOOD else 2
+        self.labels.setdefault((round(begin, 1), round(end, 1)), [None, None, None])[group] = label
 
     def label(self, label, begin, end, logs):
         """The last label of each kind wins. Labelled numbers are copied out of the 30-day logs."""
@@ -129,19 +161,23 @@ class Spells:
         return len(rows)
 
     def samples(self):
-        """Labelled spells and days per dog, to see when there is enough to compare."""
+        """Labelled spells and days per dog, to see when there is enough to compare.
+        Barking on command sounds different, so it is counted apart."""
         out = {who: 0 for who in WHO}
         days = {who: set() for who in WHO}
-        for (begin, _), (who, _mood) in self.labels.items():
-            if who:
+        reasons = {reason: 0 for reason in REASON}
+        for (begin, _), (who, _mood, reason) in self.labels.items():
+            if reason and who in (None, "mine"):
+                reasons[reason] += 1
+            if who and not (who == "mine" and reason == "commanded"):
                 out[who] += 1
                 days[who].add(time.strftime("%Y-%m-%d", time.localtime(begin)))
-        return out, {who: len(d) for who, d in days.items()}
+        return out, {who: len(d) for who, d in days.items()}, reasons
 
     def listing(self):
         rows = []
         for s in reversed(self.recent):
-            who, mood = self.labels.get((round(s.begin, 1), round(s.end, 1)), (None, None))
+            who, mood, reason = self._said(s)
             rows.append({"text": s.text(), "db": round(s.db), "label": " · ".join(
-                x for x in (WHO.get(who), MOOD.get(mood)) if x)})
+                x for x in (WHO.get(who), REASON.get(reason), MOOD.get(mood)) if x)})
         return rows
