@@ -14,6 +14,7 @@ from classifier import HOP, OTHERS, RATE, WINDOW, Classifier, level_db
 from features import FeatureLog
 from logic import BarkClock, Loudness, SessionTimer, may_talk, other_sound
 from spells import MOOD, REASON, WHO, Spells
+from weather import WeatherEar
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -23,6 +24,8 @@ API = os.environ.get("BARK_API", "http://supervisor/core/api")
 SILENCE_TIMEOUT = 20
 TALK_GAP, TEST_GAP, TALK_MAX = 600, 20, 10
 LABELS = (*WHO, *MOOD, *REASON)
+WEATHER = {"thunder": ("室外雷声", "mdi:weather-lightning"), "rain": ("室外雨声", "mdi:weather-pouring"),
+           "wind": ("室外风声", "mdi:weather-windy"), "fireworks": ("室外烟花声", "mdi:firework")}
 
 
 def log(*parts):
@@ -153,6 +156,7 @@ class Guard:
         self.loudness, self.last_db, self.counted, self.faint = Loudness(), {}, 0, 0
         self.sent, self.sent_at = None, 0.0
         self.spells = Spells(DATA)
+        self.ear = WeatherEar(os.path.join(DATA, "weather"))
         self.limits = {"whine": opt.get("whine_threshold", 0.15), "yip": 0.2, "howl": 0.3, "growl": 0.4}
         self.lock = threading.Lock()
 
@@ -181,6 +185,7 @@ class Guard:
             self.loudness.level(camera.name, t, level)
             if t >= self.speaker.muted_until:
                 score = self.model.score(wave)
+                self.ear.add(camera.name, t, self.model.weather_scores(), level)
                 if score >= camera.threshold:
                     camera.features.add(t, score, level, self.model.embedding())
                     self.loudness.bark(t - WINDOW / RATE, t)
@@ -240,7 +245,18 @@ class Guard:
             self.report(now)
             return f"{who}, {len(spans)} spells, {kept} new rows"
 
+    def weather(self, now):
+        """One reading a minute, only for looking at: nothing here notifies or controls."""
+        minute = self.ear.finished(now)
+        if minute is None:
+            return
+        for kind, (label, icon) in WEATHER.items():
+            self.ha.post(f"sensor.weather_sound_{kind}", max(minute[kind].values()), friendly_name=label,
+                         unit_of_measurement="%", state_class="measurement", icon=icon, **minute[kind],
+                         **{f"{camera}_db": db for camera, db in minute["db"].items()})
+
     def report(self, now):
+        self.weather(now)
         self.count(now)
         self.spells.settle(now)
         sounds, listing = self.spells.counts(now), self.spells.listing()
