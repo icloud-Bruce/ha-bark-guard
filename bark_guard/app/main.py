@@ -186,7 +186,7 @@ class Guard:
             if t >= self.speaker.muted_until:
                 score = self.model.score(wave)
                 self.ear.add(camera.name, t, self.model.weather_scores(), level,
-                             self.model.everything(), band_power(wave))
+                             self.model.everything(), band_power(wave), self.model.wildlife_score())
                 if score >= camera.threshold:
                     camera.features.add(t, score, level, self.model.embedding())
                     self.loudness.bark(t - WINDOW / RATE, t)
@@ -258,6 +258,16 @@ class Guard:
         self.ha.post("sensor.weather_sound_level", max(minute["db"].values()), friendly_name="室外声音响度",
                      unit_of_measurement="dB", state_class="measurement", icon="mdi:volume-high",
                      band_edges_hz=list(EDGES), **minute["db"], **self.ear.heard(self.model.labels))
+        # The back yard alone, as sensors, so Home Assistant keeps their history for telling rain from wildlife and wind.
+        if "back" in minute["db"]:
+            low, high, wildlife = self.ear.shape("back")
+            for name, value, label, unit, icon in (
+                    ("level", minute["db"]["back"], "后院响度", "dB", "mdi:volume-high"),
+                    ("low", low, "后院低音响度", "dB", "mdi:volume-medium"),
+                    ("high", high, "后院高音响度", "dB", "mdi:volume-medium"),
+                    ("wildlife", wildlife, "后院虫鸟声", "%", "mdi:bird")):
+                self.ha.post(f"sensor.back_yard_sound_{name}", value, friendly_name=label,
+                             unit_of_measurement=unit, state_class="measurement", icon=icon)
 
     def report(self, now):
         self.weather(now)

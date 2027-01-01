@@ -3,7 +3,7 @@ import zipfile
 import numpy as np
 from ai_edge_litert.interpreter import Interpreter
 
-from weather import NAMES
+from weather import NAMES, WILDLIFE
 
 RATE, WINDOW, HOP = 16000, 15600, 7800
 OTHERS = {"whine": "Whimper (dog)", "yip": "Yip", "howl": "Howl", "growl": "Growling"}
@@ -18,6 +18,7 @@ class Classifier:
         self.bark = labels.index("Bark")
         self.others = {kind: labels.index(name) for kind, name in OTHERS.items()}
         self.weather = {kind: [labels.index(name) for name in names] for kind, names in NAMES.items()}
+        self.wild = [labels.index(name) for name in WILDLIFE]
         # The embedding is an inner tensor, so inner tensors must be kept.
         self.it = Interpreter(path, num_threads=1, experimental_preserve_all_tensors=True)
         self.it.allocate_tensors()
@@ -38,6 +39,9 @@ class Classifier:
     def weather_scores(self):
         out = self.it.get_tensor(self.out)[0]
         return {kind: float(max(out[i] for i in ids)) for kind, ids in self.weather.items()}
+
+    def wildlife_score(self):
+        return float(self.it.get_tensor(self.out)[0][self.wild].max())
 
     def everything(self):
         return self.it.get_tensor(self.out)[0].astype(np.float64)
