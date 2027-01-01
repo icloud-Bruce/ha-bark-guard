@@ -10,7 +10,7 @@ import urllib.request
 import imageio_ffmpeg
 import numpy as np
 
-from classifier import EDGES, HOP, OTHERS, RATE, WINDOW, Classifier, band_power, level_db
+from classifier import HOP, OTHERS, RATE, WINDOW, Classifier, band_power, level_db
 from features import FeatureLog
 from logic import BarkClock, Loudness, SessionTimer, may_talk, other_sound
 from spells import MOOD, REASON, WHO, Spells
@@ -25,7 +25,7 @@ SILENCE_TIMEOUT = 20
 TALK_GAP, TEST_GAP, TALK_MAX = 600, 20, 10
 LABELS = (*WHO, *MOOD, *REASON)
 WEATHER = {"thunder": ("室外雷声", "mdi:weather-lightning"), "rain": ("室外雨声", "mdi:weather-pouring"),
-           "wind": ("室外风声", "mdi:weather-windy"), "fireworks": ("室外烟花声", "mdi:firework")}
+           "wind": ("室外风声", "mdi:weather-windy")}
 
 
 def log(*parts):
@@ -185,8 +185,7 @@ class Guard:
             self.loudness.level(camera.name, t, level)
             if t >= self.speaker.muted_until:
                 score = self.model.score(wave)
-                self.ear.add(camera.name, t, self.model.weather_scores(), level,
-                             self.model.everything(), band_power(wave), self.model.wildlife_score())
+                self.ear.add(camera.name, t, self.model.weather_scores(), level, band_power(wave))
                 if score >= camera.threshold:
                     camera.features.add(t, score, level, self.model.embedding())
                     self.loudness.bark(t - WINDOW / RATE, t)
@@ -251,23 +250,17 @@ class Guard:
         minute = self.ear.finished(now)
         if minute is None:
             return
+        # Plain numbers without attributes: an unchanged reading adds no row to Home Assistant's database.
         for kind, (label, icon) in WEATHER.items():
             self.ha.post(f"sensor.weather_sound_{kind}", max(minute[kind].values()), friendly_name=label,
-                         unit_of_measurement="%", state_class="measurement", icon=icon, **minute[kind],
-                         **{f"{camera}_db": db for camera, db in minute["db"].items()})
-        self.ha.post("sensor.weather_sound_level", max(minute["db"].values()), friendly_name="室外声音响度",
-                     unit_of_measurement="dB", state_class="measurement", icon="mdi:volume-high",
-                     band_edges_hz=list(EDGES), **minute["db"], **self.ear.heard(self.model.labels))
-        # The back yard alone, as sensors, so Home Assistant keeps their history for telling rain from wildlife and wind.
+                         unit_of_measurement="%", state_class="measurement", icon=icon)
+        # The back yard alone: birds and insects are mostly out front.
         if "back" in minute["db"]:
-            low, high, wildlife = self.ear.shape("back")
-            for name, value, label, unit, icon in (
-                    ("level", minute["db"]["back"], "后院响度", "dB", "mdi:volume-high"),
-                    ("low", low, "后院低音响度", "dB", "mdi:volume-medium"),
-                    ("high", high, "后院高音响度", "dB", "mdi:volume-medium"),
-                    ("wildlife", wildlife, "后院虫鸟声", "%", "mdi:bird")):
-                self.ha.post(f"sensor.back_yard_sound_{name}", value, friendly_name=label,
-                             unit_of_measurement=unit, state_class="measurement", icon=icon)
+            low, high = self.ear.shape("back")
+            for name, value, label in (("level", minute["db"]["back"], "后院响度"), ("low", low, "后院低音响度"),
+                                       ("high", high, "后院高音响度")):
+                self.ha.post(f"sensor.back_yard_sound_{name}", round(value), friendly_name=label,
+                             unit_of_measurement="dB", state_class="measurement", icon="mdi:volume-high")
 
     def report(self, now):
         self.weather(now)
